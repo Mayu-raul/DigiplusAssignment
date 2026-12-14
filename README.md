@@ -1,5 +1,5 @@
-PASTE_YOUR_RECEIPT_HERE
-<!-- Replace Line 1 above with the exact receipt string generated on the assessment portal before submitting -->
+RECEIPT:-
+DGP1.eyJ2IjoxLCJyIjoiMjMyMTQxIiwibiI6Ik1BWVVSRVNIIFJBVUwiLCJzIjoxNzk3MjMxNTI1MDk1LCJhIjp7ImExIjoiMjcxNTIzIiwiYTIiOiI2NSwyNjEuNjQgR0IiLCJhMyI6IjI1IiwiYTQiOiI0Mi4wNSUiLCJhNSI6IjYifSwidCI6eyJhMSI6WzY2NjI1OSw2NjczOTddLCJhMiI6WzY4NjA1Myw2ODYwNTNdLCJhMyI6WzcwMTc1Myw3MDE3NTNdLCJhNCI6WzcxNzAzNyw3MTcwMzddLCJhNSI6Wzc5NzE2Myw3OTcxNjNdfSwiY3IiOjkzODA1LCJnIjoxNzA4MjkzfQ.147bi8s
 
 # DigiPlus Night Shift Handover Console (`NOC-8852`)
 
