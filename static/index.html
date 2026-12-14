@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DigiPlus NOC — Night Shift Handover Console (NOC-8852)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-mark" aria-hidden="true">DP</div>
+      <div>
+        <h1>DigiPlus NOC &mdash; Night Shift Handover Console</h1>
+        <p class="subtitle" id="windowSubtitle">Loading shift telemetry window...</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <nav class="view-tabs" aria-label="Console Sections">
+        <button class="tab-btn active" data-view="all">All Sections</button>
+        <button class="tab-btn" data-view="map">Timeline Map</button>
+        <button class="tab-btn" data-view="incidents">Incidents</button>
+        <button class="tab-btn" data-view="sleeping">Sleeping Cells</button>
+      </nav>
+      <div class="handover-pill" title="Mandatory Shift Handover Reference">
+        <span class="dot-live"></span>
+        <span>handover_ref:</span>
+        <strong id="handoverRefBadge">NOC-8852</strong>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- SECTION 1: Shift KPI Summary (A1-A5 + Pipeline Throughput) -->
+    <section id="section-kpis" class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Shift Handover KPI Summary (A1&ndash;A5)</h2>
+          <p class="panel-desc">Streaming deduplication, 2h watermark ordering, odometer delta recovery, and PRB normalization</p>
+        </div>
+        <div class="throughput-strip" id="throughputStrip">
+          <span class="pill-metric">Pipeline: <strong id="tpThroughput">--</strong> rows/s</span>
+          <span class="pill-metric">Elapsed: <strong id="tpElapsed">--</strong>s</span>
+          <span class="pill-metric">Workers: <strong id="tpWorkers">--</strong></span>
+          <span class="pill-metric">Raw Rows: <strong id="tpRawRows">--</strong></span>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <div class="kpi-label">A1 &bull; Clean Readings</div>
+          <div class="kpi-value" id="kpiCleanReadings">--</div>
+          <div class="kpi-sub" id="kpiCleanSub">Loading...</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label">A2 &bull; Total DL Traffic</div>
+          <div class="kpi-value" id="kpiTotalTraffic">--</div>
+          <div class="kpi-sub" id="kpiTrafficSub">Loading...</div>
+        </article>
+        <article class="kpi-card kpi-alert">
+          <div class="kpi-label">A3 &bull; Unplanned Incidents</div>
+          <div class="kpi-value" id="kpiUnplanned">--</div>
+          <div class="kpi-sub" id="kpiIncidentsSub">Loading...</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label">A4 &bull; Mean PRB Utilization</div>
+          <div class="kpi-value" id="kpiMeanPrb">--</div>
+          <div class="kpi-sub" id="kpiPrbSub">Loading...</div>
+        </article>
+        <article class="kpi-card kpi-warn">
+          <div class="kpi-label">A5 &bull; Sleeping Cell Suspects</div>
+          <div class="kpi-value" id="kpiSleeping">--</div>
+          <div class="kpi-sub" id="kpiSleepingSub">Loading...</div>
+        </article>
+      </div>
+
+      <div class="state-summary-bar" id="stateSummaryBar"></div>
+    </section>
+
+    <!-- SECTION 2: Interactive 480-cell x 576-interval Timeline Map -->
+    <section id="section-map" class="panel" data-section="map">
+      <div class="panel-header">
+        <div>
+          <h2>480-Cell &times; 576-Interval Network Timeline Map</h2>
+          <p class="panel-desc">5-minute availability grid (48h UTC). Hover any interval for details; click any cell row to open its 5-min KPI drilldown.</p>
+        </div>
+        <div class="map-count-badge" id="mapCountBadge">480 / 480 cells</div>
+      </div>
+
+      <div class="toolbar">
+        <div class="filter-group">
+          <label>Cluster
+            <select id="filterCluster">
+              <option value="">All Clusters</option>
+            </select>
+          </label>
+          <label>Vendor
+            <select id="filterVendor">
+              <option value="">All Vendors</option>
+            </select>
+          </label>
+          <label>State Filter
+            <select id="filterStatus">
+              <option value="">All States</option>
+              <option value="outage">Has Outage</option>
+              <option value="degraded">Has Degraded</option>
+              <option value="missing">Has Missing</option>
+              <option value="decommissioned">Decommissioned</option>
+              <option value="sleeping">Sleeping Suspects</option>
+            </select>
+          </label>
+          <label>Site / Cell Search
+            <input type="text" id="filterSearch" placeholder="e.g. MH3961 or CL-08" />
+          </label>
+        </div>
+        <div class="filter-group">
+          <label class="checkbox-pill">
+            <input type="checkbox" id="toggleIssuesOnly" />
+            <span>Issues / Sleeping / Decomm only</span>
+          </label>
+          <label class="checkbox-pill">
+            <input type="checkbox" id="toggleMaintOverlay" checked />
+            <span>Maintenance Overlay</span>
+          </label>
+          <button class="btn-secondary" id="btnResetMapFilters" type="button">Reset</button>
+        </div>
+      </div>
+
+      <div class="legend-bar">
+        <span class="legend-item"><i class="swatch sw-ok"></i> Up (avail=300s)</span>
+        <span class="legend-item"><i class="swatch sw-degraded"></i> Degraded (0&lt;avail&lt;300s)</span>
+        <span class="legend-item"><i class="swatch sw-outage"></i> Down / Outage (avail=0s)</span>
+        <span class="legend-item"><i class="swatch sw-missing"></i> Missing Row (NOT outage)</span>
+        <span class="legend-item"><i class="swatch sw-decomm"></i> Decommissioned</span>
+        <span class="legend-item"><i class="swatch sw-maint"></i> Planned Maintenance Window</span>
+        <span class="legend-item"><i class="swatch sw-sleep"></i> Sleeping Cell Row</span>
+      </div>
+
+      <div class="heatmap-shell">
+        <div class="heatmap-axis-row">
+          <div class="heatmap-gutter-hdr">Cell ID</div>
+          <div class="heatmap-xaxis" id="heatmapXAxis"></div>
+        </div>
+        <div class="heatmap-scroll" id="heatmapScroll">
+          <div class="heatmap-inner" id="heatmapInner">
+            <canvas id="heatmapLabelsCanvas" class="heatmap-labels"></canvas>
+            <canvas id="heatmapCanvas" class="heatmap-grid"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: Planned & Unplanned Incidents Table -->
+    <section id="section-incidents" class="panel" data-section="incidents">
+      <div class="panel-header">
+        <div>
+          <h2>Planned &amp; Unplanned Outage Incidents</h2>
+          <p class="panel-desc">Site-correlated outages (&ge; 2 consecutive 5-min down intervals). Classified planned only when fully inside site IST maintenance window.</p>
+        </div>
+        <div class="filter-group">
+          <div class="segmented" role="group" aria-label="Incident classification filter">
+            <button type="button" class="seg-btn active" data-cls="all">All (<span id="cntAllInc">30</span>)</button>
+            <button type="button" class="seg-btn" data-cls="unplanned">Unplanned (<span id="cntUnplannedInc">25</span>)</button>
+            <button type="button" class="seg-btn" data-cls="planned">Planned (<span id="cntPlannedInc">5</span>)</button>
+          </div>
+          <input type="text" id="incidentSearch" placeholder="Search site, ticket, cell..." />
+          <label class="checkbox-pill">
+            <input type="checkbox" id="toggleMaintTable" />
+            <span>Show All 10 Maintenance Windows</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="incidentsTable">
+          <thead>
+            <tr>
+              <th data-sort="incident_id">Incident ID</th>
+              <th data-sort="classification">Class</th>
+              <th data-sort="site_id">Site (Cluster / Vendor)</th>
+              <th data-sort="affected_cell_count">Affected Cells</th>
+              <th data-sort="start_epoch">Start (UTC / IST)</th>
+              <th data-sort="end_epoch">End (UTC / IST)</th>
+              <th data-sort="duration_min">Duration</th>
+              <th data-sort="maintenance_ticket">Maintenance Ticket &amp; Activity</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="incidentsTbody">
+            <tr><td colspan="9" class="empty-cell">Loading incidents...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="maintenanceSubpanel" class="maint-subpanel hidden">
+        <h3>Scheduled Maintenance Windows (data/maintenance.csv &mdash; IST &rarr; UTC)</h3>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>Ticket</th>
+                <th>Site</th>
+                <th>Cluster / Vendor</th>
+                <th>Activity</th>
+                <th>Window (IST)</th>
+                <th>Window (UTC)</th>
+                <th>Duration</th>
+                <th>Matched Incidents</th>
+              </tr>
+            </thead>
+            <tbody id="maintenanceTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: Sleeping-Cell Suspects & Evidence Charts -->
+    <section id="section-sleeping" class="panel" data-section="sleeping">
+      <div class="panel-header">
+        <div>
+          <h2>Sleeping-Cell Suspects (Day 1 vs Day 2 Evidence)</h2>
+          <p class="panel-desc">Active cells maintaining <code>avail_sec = 300</code> while experiencing sustained Day 2 traffic, PRB, and RRC collapse versus their Day 1 same-hour baseline.</p>
+        </div>
+        <div class="filter-group">
+          <div class="segmented" role="group" aria-label="Evidence metric selector">
+            <button type="button" class="seg-btn active" data-metric="dl_mb">Traffic (MB/hr)</button>
+            <button type="button" class="seg-btn" data-metric="prb">PRB Util (%)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sleeping-grid" id="sleepingGrid">
+        <div class="empty-cell">Loading sleeping-cell evidence...</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Floating Tooltip for Heatmap -->
+  <div id="mapTooltip" class="map-tooltip hidden" role="status"></div>
+
+  <!-- Cell Drilldown Modal / Drawer -->
+  <div id="cellModalBackdrop" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalCellTitle">
+      <div class="modal-header">
+        <div>
+          <h3 id="modalCellTitle">Cell Drilldown</h3>
+          <p id="modalCellMeta" class="panel-desc"></p>
+        </div>
+        <button id="btnCloseModal" class="btn-close" type="button" aria-label="Close drilldown">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-kpis" id="modalCellKpis"></div>
+        <div class="drilldown-chart-box">
+          <div class="chart-title-row">
+            <span>48h Five-Minute Telemetry: DL Traffic (MB) &amp; PRB Utilization (%)</span>
+            <span class="chart-legend-inline">
+              <i class="swatch sw-dl"></i> DL Traffic (MB)
+              <i class="swatch sw-prb"></i> PRB (%)
+              <i class="swatch sw-outage"></i> Outage / Degraded
+            </span>
+          </div>
+          <canvas id="drilldownTrafficCanvas" width="960" height="230"></canvas>
+        </div>
+        <div class="drilldown-chart-box">
+          <div class="chart-title-row">
+            <span>Cell Availability (sec / 300s) &amp; RRC Connections</span>
+            <span class="chart-legend-inline">
+              <i class="swatch sw-ok"></i> Avail Sec
+              <i class="swatch sw-rrc"></i> RRC Conn
+              <i class="swatch sw-maint"></i> Maint Window
+            </span>
+          </div>
+          <canvas id="drilldownAvailCanvas" width="960" height="170"></canvas>
+        </div>
+        <div class="modal-context" id="modalCellContext"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
