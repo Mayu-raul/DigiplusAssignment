@@ -720,16 +720,22 @@ def run_detection(
     profiles = build_cell_daily_profiles(cells_meta=cells, cell_records=cell_records)
     sleeping_cells = detect_sleeping_cells(cell_daily_profiles=profiles, cells_meta=cells)
 
-    total_traffic_bytes = sum(
-        int(rec[3]) for recs in cell_records.values() for rec in recs
-    )
+    total_traffic_bytes = 0
     prb_sum = 0.0
     prb_count = 0
     for recs in cell_records.values():
         for rec in recs:
-            if rec[4] is not None:
-                prb_sum += float(rec[4])
-                prb_count += 1
+            if isinstance(rec, tuple):
+                total_traffic_bytes += int(rec[3])
+                if rec[4] is not None:
+                    prb_sum += float(rec[4])
+                    prb_count += 1
+            else:
+                slot = _extract_slot_dict(rec)
+                total_traffic_bytes += slot["dl_bytes_delta"]
+                if slot["prb_util"] is not None:
+                    prb_sum += slot["prb_util"]
+                    prb_count += 1
     mean_prb_pct = round(prb_sum / prb_count, 6) if prb_count > 0 else 0.0
 
     return {
