@@ -28,7 +28,7 @@ from src.models import (
 )
 
 DAY_SEC = 86400
-MIN_OUTAGE_INTERVALS = 2
+MIN_OUTAGE_INTERVALS = 3
 MIN_SLEEP_SLOTS = 12  # 60 minutes minimum sustained silent-while-available window
 MAX_SLEEP_GAP_SLOTS = 1  # Allow bridging a single missing telemetry slot inside a sleep streak
 SLEEP_PRB_MAX_PCT = 5.0
@@ -100,8 +100,9 @@ def _extract_window_bounds(win: Any) -> tuple[str, str, int, int]:
 def _find_cell_outage_streaks(
     cell_id: str,
     records: Sequence[Any],
+    min_outage_intervals: int = MIN_OUTAGE_INTERVALS,
 ) -> list[dict[str, Any]]:
-    """Find R4/R5 outage streaks (>=2 consecutive 5-min slots with avail_sec == 0)."""
+    """Find R4/R5 outage streaks (>=min_outage_intervals consecutive 5-min slots with avail_sec == 0)."""
     if not records:
         return []
 
@@ -120,7 +121,7 @@ def _find_cell_outage_streaks(
             run_prev = ts
             run_count += 1
             continue
-        if run_count >= MIN_OUTAGE_INTERVALS:
+        if run_count >= min_outage_intervals:
             end_epoch = run_prev + INTERVAL_SEC
             streaks.append({
                 "cell_id": cell_id,
@@ -134,7 +135,7 @@ def _find_cell_outage_streaks(
         run_prev = ts
         run_count = 1
 
-    if run_count >= MIN_OUTAGE_INTERVALS:
+    if run_count >= min_outage_intervals:
         end_epoch = run_prev + INTERVAL_SEC
         streaks.append({
             "cell_id": cell_id,
@@ -152,6 +153,7 @@ def detect_site_incidents(
     site_id: str,
     cell_intervals_map: Mapping[str, Sequence[Any]],
     maintenance_windows: Optional[Sequence[Any]] = None,
+    min_outage_intervals: int = MIN_OUTAGE_INTERVALS,
 ) -> list[dict[str, Any]]:
     """Detect and classify site-level outage incidents for one site per R4/R5/R6.
 
@@ -168,7 +170,13 @@ def detect_site_incidents(
     """
     all_streaks: list[dict[str, Any]] = []
     for cell_id in sorted(cell_intervals_map):
-        all_streaks.extend(_find_cell_outage_streaks(cell_id, cell_intervals_map[cell_id]))
+        all_streaks.extend(
+            _find_cell_outage_streaks(
+                cell_id,
+                cell_intervals_map[cell_id],
+                min_outage_intervals=min_outage_intervals,
+            )
+        )
 
     if not all_streaks:
         return []
@@ -659,6 +667,7 @@ def detect_all_incidents(
     cells_meta: Mapping[str, CellMeta],
     maintenance: Mapping[str, Sequence[Any]],
     cell_records: Mapping[str, Sequence[Any]],
+    min_outage_intervals: int = MIN_OUTAGE_INTERVALS,
 ) -> list[dict[str, Any]]:
     """Run site-level outage detection (R4/R5/R6) across all sites in the inventory."""
     cells_by_site: dict[str, dict[str, Sequence[Any]]] = {}
@@ -672,6 +681,7 @@ def detect_all_incidents(
                 site_id=site_id,
                 cell_intervals_map=cells_by_site[site_id],
                 maintenance_windows=maintenance.get(site_id, ()),
+                min_outage_intervals=min_outage_intervals,
             )
         )
 
@@ -684,6 +694,7 @@ def run_detection(
     maintenance: Mapping[str, Sequence[Any]],
     cell_records: Mapping[str, Sequence[Any]],
     grid_data: Optional[Mapping[str, Any]] = None,
+    min_outage_intervals: int = MIN_OUTAGE_INTERVALS,
 ) -> dict[str, Any]:
     """Pipeline detection entrypoint invoked by src.pipeline._try_run_detection."""
     del grid_data  # Outage detection uses raw avail_sec==0 per R4, never grid missing indicators.
@@ -692,12 +703,13 @@ def run_detection(
         cells_meta=cells,
         maintenance=maintenance,
         cell_records=cell_records,
+        min_outage_intervals=min_outage_intervals,
     )
     planned_incidents = [inc for inc in incidents if inc["planned"]]
     unplanned_incidents = [inc for inc in incidents if not inc["planned"]]
 
-    # Count isolated single-slot avail_sec == 0 readings rejected by R5
-    single_slot_events = 0
+    # Count short avail_sec == 0 streaks rejected by R5 (< min_outage_intervals)
+    short_streaks_excluded = 0
     for cell_id, recs in cell_records.items():
         del cell_id
         pairs = sorted((_extract_ts_avail(r) for r in recs), key=lambda x: x[0])
@@ -710,12 +722,12 @@ def run_detection(
             if ts - prev_ts == INTERVAL_SEC:
                 run_len += 1
             else:
-                if run_len == 1:
-                    single_slot_events += 1
+                if run_len < min_outage_intervals:
+                    short_streaks_excluded += 1
                 run_len = 1
             prev_ts = ts
-        if run_len == 1:
-            single_slot_events += 1
+        if run_len < min_outage_intervals:
+            short_streaks_excluded += 1
 
     profiles = build_cell_daily_profiles(cells_meta=cells, cell_records=cell_records)
     sleeping_cells = detect_sleeping_cells(cell_daily_profiles=profiles, cells_meta=cells)
@@ -747,7 +759,8 @@ def run_detection(
             "total_incidents": len(incidents),
             "planned_incidents": len(planned_incidents),
             "unplanned_incidents": len(unplanned_incidents),
-            "single_interval_down_excluded": single_slot_events,
+            "min_outage_intervals": min_outage_intervals,
+            "single_interval_down_excluded": short_streaks_excluded,
             "sleeping_cells_count": len(sleeping_cells),
             "sleeping_cell_ids": [s["cell_id"] for s in sleeping_cells],
         },

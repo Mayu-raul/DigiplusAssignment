@@ -30,14 +30,20 @@ uvicorn src.api:app --host 127.0.0.1 --port 8000
 Open `http://127.0.0.1:8000` in your browser (no login screen). If `out/` does not exist yet, the FastAPI lifespan startup automatically runs `run_pipeline(workers=4)` first.
 Every JSON endpoint and error payload includes the top-level field `"handover_ref": "NOC-8852"`.
 
-### 5. Run the test suite
+### 5. Apply incremental late collector feed (Change Request, without re-reading `kpi_5min.csv`)
+```bash
+python -m src.pipeline --late data/kpi_late.csv --min-outage-intervals 3
+```
+This reads the persisted state in `out/`, streams only the `86` rows in `data/kpi_late.csv` (bypassing the 2-hour watermark), applies R1/R3/R7 updates only to the `23` affected cells (`69` inserted, `17` replaced), and re-runs incident detection with a `3`-interval consecutive outage threshold (`0.68s` merge time).
+
+### 6. Run the test suite
 ```bash
 python -m pytest -v
 ```
 
 ---
 
-## Verified Answers (A1–A5)
+## Verified Answers (A1–A7)
 
 | Metric | Value | Notes |
 | --- | --- | --- |
@@ -46,6 +52,8 @@ python -m pytest -v
 | **A3 · Unplanned incidents** | `25` | `30` total site incidents (`5` planned inside IST→UTC maintenance windows, `25` unplanned; `11` single-slot down events excluded per R5) |
 | **A4 · Mean PRB, %** | `42.05` | `42.045155%` across `272,167` non-empty samples (`1,356` empty values skipped per R7; `CHARLIE` normalized `×100`) |
 | **A5 · Sleeping cells** | `MH3961-3, MH5556-3, MH7254-3, MH7886-1, MH7886-2, MH8753-3` | `6` active Day-2 cells with `avail_sec = 300`, normal Day-1 busy-hour traffic, and sustained zero-traffic windows on Day 2 |
+| **A6 · Total traffic after change, GB** | `65262.41` | `65,262,410,595,643` bytes ÷ `1,000,000,000` (`65262.410596` GB across `273,592` clean readings after merging `kpi_late.csv` incrementally) |
+| **A7 · Unplanned incidents after change** | `21` | `26` total site incidents (`5` planned, `21` unplanned) with `min_outage_intervals = 3` and `kpi_late.csv` applied |
 
 ---
 

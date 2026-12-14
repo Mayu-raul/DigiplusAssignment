@@ -48,17 +48,18 @@ def test_handover_ref_on_all_json_endpoints_and_errors():
 def test_summary_and_incidents_data():
     with TestClient(app) as client:
         summary = client.get("/api/summary").json()
-        assert summary["a1_clean_readings"] == 273523
-        assert round(summary["a2_total_traffic_gb"], 2) == 65261.64
-        assert summary["a3_unplanned_incidents"] == 25
+        assert summary["clean_readings"] == 273592
+        assert round(summary["a6_total_traffic_gb"], 2) == 65262.41
+        assert summary["a7_unplanned_incidents"] == 21
         assert summary["a3_planned_incidents"] == 5
         assert round(summary["a4_mean_prb_pct"], 2) == 42.05
         assert summary["a5_sleeping_cells"] == 6
+        assert summary["change_request"]["reread_full_feed"] is False
 
         incidents = client.get("/api/incidents").json()
-        assert incidents["total"] == 30
+        assert incidents["total"] == 26
         assert incidents["planned_count"] == 5
-        assert incidents["unplanned_count"] == 25
+        assert incidents["unplanned_count"] == 21
         assert len(incidents["maintenance_windows"]) == 10
         assert all("start_ist" in inc and "end_ist" in inc for inc in incidents["incidents"])
 

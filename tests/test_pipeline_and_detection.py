@@ -18,7 +18,7 @@ from src.models import (
     parse_ist_to_utc_epoch,
     parse_utc_iso,
 )
-from src.pipeline import run_pipeline
+from src.pipeline import apply_late_feed, run_pipeline
 
 
 def _write_csv(path: Path, header: list[str], rows: list[list[object]]) -> None:
@@ -125,7 +125,7 @@ def test_r4_r5_r6_incident_merging_and_ist_maintenance() -> None:
         end_ist="2026-12-08 03:40",
     )
 
-    incidents = detect_site_incidents("MH1", cell_map, [win])
+    incidents = detect_site_incidents("MH1", cell_map, [win], min_outage_intervals=2)
     assert len(incidents) == 2
 
     first, second = incidents
@@ -220,3 +220,69 @@ def test_real_dataset_single_vs_four_worker_parity() -> None:
         assert res_1["summary"][key] == res_4["summary"][key]
 
     assert res_1["detection"]["metrics"] == res_4["detection"]["metrics"]
+
+
+def test_change_request_incremental_late_merge_without_rereading_feed(tmp_path: Path) -> None:
+    cells_csv = tmp_path / "cells.csv"
+    maint_csv = tmp_path / "maintenance.csv"
+    kpi_csv = tmp_path / "kpi_5min.csv"
+    late_csv = tmp_path / "kpi_late.csv"
+    out_dir = tmp_path / "out"
+
+    _write_csv(
+        cells_csv,
+        ["cell_id", "site_id", "cluster", "vendor", "band_mhz", "status", "decommissioned_at"],
+        [["S1-1", "S1", "CL-01", "CHARLIE", 2300, "active", ""]],
+    )
+    _write_csv(maint_csv, ["ticket", "site_id", "activity", "start_ist", "end_ist"], [])
+
+    # Initial feed has a 2-slot outage (qualifies under rule=2, disqualified under rule=3)
+    # and a missing slot at 00:15 followed by a later restart at 00:20
+    _write_csv(
+        kpi_csv,
+        ["ingest_seq", "ts", "cell_id", "dl_bytes_total", "prb_util", "rrc_conn", "drop_calls", "call_attempts", "avail_sec"],
+        [
+            [1, "2026-12-07T00:00:00Z", "S1-1", 1000, "0.20", 1, 0, 1, 300],
+            [2, "2026-12-07T00:05:00Z", "S1-1", 1000, "0.00", 0, 0, 0, 0],
+            [3, "2026-12-07T00:10:00Z", "S1-1", 1000, "0.00", 0, 0, 0, 0],
+            [4, "2026-12-07T00:20:00Z", "S1-1", 500, "0.30", 2, 0, 2, 300],
+        ],
+    )
+    init_res = run_pipeline(
+        kpi_path=kpi_csv,
+        cells_path=cells_csv,
+        maintenance_path=maint_csv,
+        workers=1,
+        out_dir=out_dir,
+        write_outputs=True,
+        min_outage_intervals=2,
+    )
+    assert init_res["detection"]["metrics"]["unplanned_incidents"] == 1
+
+    # Remove initial feed so apply_late_feed proves it NEVER re-reads kpi_5min.csv
+    kpi_csv.unlink()
+
+    # Late collector fills 00:15 with avail_sec=0 (extending streak to 3 slots!)
+    # and replaces 00:20 with a higher ingest_seq reading
+    _write_csv(
+        late_csv,
+        ["ingest_seq", "ts", "cell_id", "dl_bytes_total", "prb_util", "rrc_conn", "drop_calls", "call_attempts", "avail_sec"],
+        [
+            [99, "2026-12-07T00:15:00Z", "S1-1", 1000, "0.00", 0, 0, 0, 0],
+            [100, "2026-12-07T00:20:00Z", "S1-1", 1800, "0.40", 3, 0, 3, 300],
+        ],
+    )
+    late_res = apply_late_feed(
+        late_path=late_csv,
+        cells_path=cells_csv,
+        maintenance_path=maint_csv,
+        out_dir=out_dir,
+        write_outputs=True,
+        min_outage_intervals=3,
+    )
+    assert late_res["summary"]["clean_readings"] == 5
+    assert late_res["summary"]["total_traffic_bytes"] == 800
+    assert late_res["summary"]["change_request"]["reread_full_feed"] is False
+    assert late_res["summary"]["change_request"]["late_inserted"] == 1
+    assert late_res["summary"]["change_request"]["late_replaced"] == 1
+    assert late_res["detection"]["metrics"]["unplanned_incidents"] == 1

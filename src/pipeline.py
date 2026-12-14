@@ -314,6 +314,7 @@ def _try_run_detection(
     cell_records: dict[str, list[tuple]],
     grid_data: dict[str, Any],
     detector: Any = None,
+    min_outage_intervals: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """Invoke src.detection if supplied or importable; return None if unavailable."""
     mod = detector
@@ -323,12 +324,17 @@ def _try_run_detection(
         except ImportError:
             return None
 
+    kwargs: dict[str, Any] = {}
+    if min_outage_intervals is not None:
+        kwargs["min_outage_intervals"] = min_outage_intervals
+
     if hasattr(mod, "run_detection"):
         return mod.run_detection(
             cells=cells,
             maintenance=maintenance,
             cell_records=cell_records,
             grid_data=grid_data,
+            **kwargs,
         )
     if hasattr(mod, "analyze_pipeline_outputs"):
         return mod.analyze_pipeline_outputs(
@@ -378,6 +384,7 @@ def run_pipeline(
     batch_size: int = DEFAULT_BATCH_SIZE,
     queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
     detector: Any = None,
+    min_outage_intervals: Optional[int] = None,
 ) -> dict[str, Any]:
     """Stream kpi_5min.csv row-by-row through site-sharded workers and emit clean metrics."""
     if workers < 1:
@@ -543,6 +550,7 @@ def run_pipeline(
         cell_records=cell_records,
         grid_data=grid_data,
         detector=detector,
+        min_outage_intervals=min_outage_intervals,
     )
 
     if write_outputs:
@@ -575,6 +583,240 @@ def run_pipeline(
     }
 
 
+def _parse_prb_value(prb_str: str, vendor: str) -> Optional[float]:
+    """Parse prb_util string per R7 (skip empty; scale CHARLIE 0..1 -> 0..100)."""
+    s = prb_str.strip()
+    if s == "":
+        return None
+    val = float(s)
+    if vendor == "CHARLIE":
+        val *= 100.0
+    return val
+
+
+def _recompute_cell_odometer(records: list[tuple]) -> list[tuple]:
+    """Sort a cell's intervals chronologically and recompute R3 dl_bytes_delta & counter_reset."""
+    ordered = sorted(records, key=lambda r: r[0])
+    recomputed: list[tuple] = []
+    prev_dl: Optional[int] = None
+    for rec in ordered:
+        ts_epoch, ingest_seq, dl_total = rec[0], rec[1], rec[2]
+        if prev_dl is None:
+            dl_delta = 0
+            counter_reset = False
+        elif dl_total >= prev_dl:
+            dl_delta = dl_total - prev_dl
+            counter_reset = False
+        else:
+            dl_delta = dl_total
+            counter_reset = True
+        prev_dl = dl_total
+        recomputed.append((
+            ts_epoch,
+            ingest_seq,
+            dl_total,
+            dl_delta,
+            rec[4],
+            rec[5],
+            rec[6],
+            rec[7],
+            rec[8],
+            counter_reset,
+        ))
+    return recomputed
+
+
+def apply_late_feed(
+    late_path: str | Path = DEFAULT_DATA_DIR / "kpi_late.csv",
+    cells_path: str | Path = DEFAULT_DATA_DIR / "cells.csv",
+    maintenance_path: str | Path = DEFAULT_DATA_DIR / "maintenance.csv",
+    out_dir: str | Path = DEFAULT_OUT_DIR,
+    write_outputs: bool = True,
+    detector: Any = None,
+    min_outage_intervals: int = 3,
+) -> dict[str, Any]:
+    """Incrementally merge late collector rows into persisted state without re-reading kpi_5min.csv."""
+    t_start = time.perf_counter()
+    out_path = Path(out_dir)
+    summary_file = out_path / "summary.json"
+    series_file = out_path / "cell_series.json"
+    if not summary_file.is_file() or not series_file.is_file():
+        raise FileNotFoundError(
+            f"Persisted pipeline outputs missing in {out_path}; run initial pipeline first."
+        )
+
+    cells = load_cells(cells_path)
+    maintenance = load_maintenance(maintenance_path)
+
+    with open(summary_file, "r", encoding="utf-8") as f:
+        prev_summary = json.load(f)
+    with open(series_file, "r", encoding="utf-8") as f:
+        series_payload = json.load(f)
+
+    cell_records: dict[str, list[tuple]] = {
+        cid: [tuple(r) for r in recs]
+        for cid, recs in series_payload.get("cells", {}).items()
+    }
+
+    # Stream kpi_late.csv row-by-row (bypassing 2h watermark since rows are >2h late)
+    late_by_cell: dict[str, dict[int, tuple]] = {}
+    late_raw_rows = 0
+    late_intra_dups = 0
+    with open(late_path, "r", newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader, None)
+        if header is None:
+            raise ValueError(f"Empty late KPI file: {late_path}")
+        for row in reader:
+            late_raw_rows += 1
+            cell_id = row[2]
+            cell_meta = cells.get(cell_id)
+            if cell_meta is None:
+                continue
+            ts_epoch = parse_utc_iso(row[1])
+            ingest_seq = int(row[0])
+            dl_total = int(row[3])
+            prb_val = _parse_prb_value(row[4], cell_meta.vendor)
+            candidate = (
+                ts_epoch,
+                ingest_seq,
+                dl_total,
+                0,
+                prb_val,
+                int(row[5]),
+                int(row[6]),
+                int(row[7]),
+                int(row[8]),
+                False,
+            )
+            cell_bucket = late_by_cell.setdefault(cell_id, {})
+            existing_late = cell_bucket.get(ts_epoch)
+            if existing_late is None:
+                cell_bucket[ts_epoch] = candidate
+            else:
+                late_intra_dups += 1
+                if ingest_seq > existing_late[1]:
+                    cell_bucket[ts_epoch] = candidate
+
+    # Merge into persisted intervals only for cells touched by late feed, then recompute R3
+    late_inserted = 0
+    late_replaced = 0
+    late_ignored_stale = 0
+    for cell_id, incoming_map in late_by_cell.items():
+        merged_map = {rec[0]: rec for rec in cell_records.get(cell_id, ())}
+        for ts_epoch, candidate in incoming_map.items():
+            cur = merged_map.get(ts_epoch)
+            if cur is None:
+                merged_map[ts_epoch] = candidate
+                late_inserted += 1
+            elif candidate[1] > cur[1]:
+                merged_map[ts_epoch] = candidate
+                late_replaced += 1
+            else:
+                late_ignored_stale += 1
+        cell_records[cell_id] = _recompute_cell_odometer(list(merged_map.values()))
+
+    # Re-aggregate network totals directly from in-memory cell_records
+    clean_readings = 0
+    counter_restarts = 0
+    total_bytes = 0
+    prb_sum = 0.0
+    prb_count = 0
+    min_ts: Optional[int] = None
+    max_ts: Optional[int] = None
+
+    for recs in cell_records.values():
+        clean_readings += len(recs)
+        for rec in recs:
+            ts_ep = rec[0]
+            if min_ts is None or ts_ep < min_ts:
+                min_ts = ts_ep
+            if max_ts is None or ts_ep > max_ts:
+                max_ts = ts_ep
+            total_bytes += rec[3]
+            if rec[9]:
+                counter_restarts += 1
+            if rec[4] is not None:
+                prb_sum += rec[4]
+                prb_count += 1
+
+    start_epoch = min_ts if min_ts is not None else int(prev_summary.get("start_epoch", 0))
+    end_epoch = max_ts if max_ts is not None else int(prev_summary.get("end_epoch", 0))
+    num_slots = ((end_epoch - start_epoch) // INTERVAL_SEC + 1) if max_ts is not None else 0
+    mean_prb_pct = (prb_sum / prb_count) if prb_count > 0 else 0.0
+    elapsed_sec = time.perf_counter() - t_start
+
+    grid_data = _build_grid_and_site_outages(
+        cells=cells,
+        maintenance=maintenance,
+        cell_records=cell_records,
+        start_epoch=start_epoch,
+        num_slots=num_slots,
+    )
+    detection_result = _try_run_detection(
+        cells=cells,
+        maintenance=maintenance,
+        cell_records=cell_records,
+        grid_data=grid_data,
+        detector=detector,
+        min_outage_intervals=min_outage_intervals,
+    )
+
+    summary: dict[str, Any] = {
+        **prev_summary,
+        "handover_ref": HANDOVER_REF,
+        "clean_readings": clean_readings,
+        "counter_restarts": counter_restarts,
+        "total_traffic_bytes": total_bytes,
+        "total_traffic_gb": round(total_bytes / GB_DIVISOR, 6),
+        "mean_prb_pct": round(mean_prb_pct, 6),
+        "prb_samples": prb_count,
+        "start_epoch": start_epoch,
+        "end_epoch": end_epoch,
+        "start_utc": format_utc_iso(start_epoch) if max_ts is not None else prev_summary.get("start_utc"),
+        "end_utc": format_utc_iso(end_epoch) if max_ts is not None else prev_summary.get("end_utc"),
+        "num_slots": num_slots,
+        "change_request": {
+            "late_file": Path(late_path).name,
+            "late_rows_read": late_raw_rows,
+            "late_intra_dups": late_intra_dups,
+            "late_inserted": late_inserted,
+            "late_replaced": late_replaced,
+            "late_ignored_stale": late_ignored_stale,
+            "cells_touched": len(late_by_cell),
+            "min_outage_intervals": min_outage_intervals,
+            "merge_elapsed_sec": round(elapsed_sec, 4),
+            "reread_full_feed": False,
+        },
+    }
+
+    if write_outputs:
+        out_path.mkdir(parents=True, exist_ok=True)
+        with open(out_path / "summary.json", "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        with open(out_path / "grid.json", "w", encoding="utf-8") as f:
+            json.dump(grid_data, f)
+        with open(out_path / "cell_series.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "handover_ref": HANDOVER_REF,
+                    "fields": INTERVAL_FIELDS,
+                    "cells": {cid: cell_records.get(cid, []) for cid in sorted(cells)},
+                },
+                f,
+            )
+        if detection_result is not None:
+            with open(out_path / "detection.json", "w", encoding="utf-8") as f:
+                json.dump(detection_result, f, indent=2)
+
+    return {
+        "summary": summary,
+        "grid": grid_data,
+        "cell_records": cell_records,
+        "detection": detection_result,
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="DigiPlus NOC streaming KPI pipeline")
     parser.add_argument("--workers", type=int, default=4, help="Number of worker processes (default: 4)")
@@ -589,11 +831,30 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory")
     parser.add_argument("--no-write", action="store_true", help="Skip writing JSON output files")
     parser.add_argument("--benchmark", action="store_true", help="Run 1 vs 4 worker benchmark")
+    parser.add_argument("--late", type=Path, default=None, help="Apply incremental late CSV without re-reading full feed")
+    parser.add_argument(
+        "--min-outage-intervals",
+        type=int,
+        default=None,
+        help="Minimum consecutive down intervals for an incident (default: 3)",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = _parse_args()
+
+    if args.late is not None:
+        res = apply_late_feed(
+            late_path=args.late,
+            cells_path=args.cells,
+            maintenance_path=args.maintenance,
+            out_dir=args.out_dir,
+            write_outputs=not args.no_write,
+            min_outage_intervals=args.min_outage_intervals or 3,
+        )
+        print(json.dumps({"summary": res["summary"], "metrics": res["detection"]["metrics"]}, indent=2))
+        return
 
     if args.benchmark:
         results = []
@@ -605,6 +866,7 @@ def main() -> None:
                 workers=w,
                 out_dir=args.out_dir,
                 write_outputs=(not args.no_write and w == 4),
+                min_outage_intervals=args.min_outage_intervals,
             )
             results.append(res["summary"])
 
@@ -626,6 +888,7 @@ def main() -> None:
         workers=args.workers,
         out_dir=args.out_dir,
         write_outputs=not args.no_write,
+        min_outage_intervals=args.min_outage_intervals,
     )
     print(json.dumps(res["summary"], indent=2))
 

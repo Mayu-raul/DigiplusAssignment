@@ -25,7 +25,7 @@ from src.models import (
     format_utc_iso,
     load_maintenance,
 )
-from src.pipeline import DEFAULT_DATA_DIR, DEFAULT_OUT_DIR, INTERVAL_FIELDS, run_pipeline
+from src.pipeline import DEFAULT_DATA_DIR, DEFAULT_OUT_DIR, INTERVAL_FIELDS, apply_late_feed, run_pipeline
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
@@ -92,9 +92,10 @@ class NOCDataStore:
                 self.load(force_recompute=False)
 
     def load(self, force_recompute: bool = False, workers: int = 4) -> None:
-        """Load JSON artifacts from out/ (running pipeline if missing or forced)."""
+        """Load JSON artifacts from out/ (running pipeline + late merge if missing or forced)."""
         with self._lock:
             if force_recompute or not self._outputs_exist():
+                late_file = self.data_dir / "kpi_late.csv"
                 run_pipeline(
                     kpi_path=self.data_dir / "kpi_5min.csv",
                     cells_path=self.data_dir / "cells.csv",
@@ -102,7 +103,17 @@ class NOCDataStore:
                     workers=workers,
                     out_dir=self.out_dir,
                     write_outputs=True,
+                    min_outage_intervals=3,
                 )
+                if late_file.is_file():
+                    apply_late_feed(
+                        late_path=late_file,
+                        cells_path=self.data_dir / "cells.csv",
+                        maintenance_path=self.data_dir / "maintenance.csv",
+                        out_dir=self.out_dir,
+                        write_outputs=True,
+                        min_outage_intervals=3,
+                    )
 
             with open(self.out_dir / "summary.json", "r", encoding="utf-8") as f:
                 self.summary = json.load(f)
@@ -311,9 +322,34 @@ async def recompute_pipeline(workers: int = Query(default=4, ge=1, le=16)) -> Ha
     )
 
 
+@app.post("/api/apply-late")
+async def apply_late_endpoint(min_outage_intervals: int = Query(default=3, ge=1, le=12)) -> HandoverJSONResponse:
+    """Incrementally merge kpi_late.csv without re-reading kpi_5min.csv and refresh cache."""
+    late_file = store.data_dir / "kpi_late.csv"
+    if not late_file.is_file():
+        raise HTTPException(status_code=404, detail="kpi_late.csv not found in data directory")
+    with store._lock:
+        apply_late_feed(
+            late_path=late_file,
+            cells_path=store.data_dir / "cells.csv",
+            maintenance_path=store.data_dir / "maintenance.csv",
+            out_dir=store.out_dir,
+            write_outputs=True,
+            min_outage_intervals=min_outage_intervals,
+        )
+        store.load(force_recompute=False)
+    return HandoverJSONResponse(
+        {
+            "status": "late_applied",
+            "summary": store.summary,
+            "metrics": store.detection.get("metrics", {}),
+        }
+    )
+
+
 @app.get("/api/summary")
 async def get_summary() -> HandoverJSONResponse:
-    """Return shift KPI summary, pipeline throughput, A1-A5 answers, and filter facets."""
+    """Return shift KPI summary, pipeline throughput, A1-A7 answers, and filter facets."""
     store.ensure_loaded()
     s = store.summary
     m = store.detection.get("metrics", {})
@@ -327,6 +363,8 @@ async def get_summary() -> HandoverJSONResponse:
         "a4_mean_prb_pct": s.get("mean_prb_pct", 0.0),
         "a5_sleeping_cells": m.get("sleeping_cells_count", 0),
         "a5_sleeping_cell_ids": m.get("sleeping_cell_ids", []),
+        "a6_total_traffic_gb": s.get("total_traffic_gb", 0.0),
+        "a7_unplanned_incidents": m.get("unplanned_incidents", 0),
     }
 
     return HandoverJSONResponse(

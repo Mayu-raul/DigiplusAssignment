@@ -83,12 +83,13 @@ def test_r4_only_avail_sec_zero_is_down_missing_and_positive_are_not():
     incidents = detect_site_incidents("S1", {"S1-1": records})
     assert incidents == []
 
-    # Now add 2 consecutive avail_sec == 0 intervals -> must trigger 1 incident
+    # Now add 2 consecutive avail_sec == 0 intervals -> triggers with min_outage_intervals=2, ignored with 3
     records_with_down = records + [
         _rec(t0 + 7 * INTERVAL_SEC, avail_sec=0),
         _rec(t0 + 8 * INTERVAL_SEC, avail_sec=0),
     ]
-    incidents = detect_site_incidents("S1", {"S1-1": records_with_down})
+    assert detect_site_incidents("S1", {"S1-1": records_with_down}, min_outage_intervals=3) == []
+    incidents = detect_site_incidents("S1", {"S1-1": records_with_down}, min_outage_intervals=2)
     assert len(incidents) == 1
     assert incidents[0]["start_epoch"] == t0 + 7 * INTERVAL_SEC
     assert incidents[0]["end_epoch"] == t0 + 9 * INTERVAL_SEC
@@ -148,7 +149,7 @@ def test_r5_missing_row_breaks_streak():
         _rec(t0 + 3 * INTERVAL_SEC, avail_sec=0),
         _rec(t0 + 4 * INTERVAL_SEC, avail_sec=0),
     ]
-    incidents = detect_site_incidents("S1", {"S1-1": recs_2_gap_2})
+    incidents = detect_site_incidents("S1", {"S1-1": recs_2_gap_2}, min_outage_intervals=2)
     assert len(incidents) == 2
     assert incidents[0]["start_epoch"] == t0
     assert incidents[0]["end_epoch"] == t0 + 2 * INTERVAL_SEC
@@ -181,7 +182,7 @@ def test_r5_overlapping_cell_outages_merge_and_non_overlapping_stay_separate():
         ],
     }
 
-    incidents = detect_site_incidents("S1", cell_map)
+    incidents = detect_site_incidents("S1", cell_map, min_outage_intervals=2)
     assert len(incidents) == 3
 
     assert incidents[0]["start_epoch"] == t0 + 1 * INTERVAL_SEC
@@ -232,6 +233,7 @@ def test_r6_ist_to_utc_conversion_and_maintenance_classification(tmp_path: Path)
             ]
         },
         maintenance_windows=maint["S1"],
+        min_outage_intervals=2,
     )
     # Two streaks: [win_start, win_start+600) is 2 slots -> planned; last single slot excluded
     assert len(inc_full) == 1
@@ -259,6 +261,7 @@ def test_r6_ist_to_utc_conversion_and_maintenance_classification(tmp_path: Path)
             ]
         },
         maintenance_windows=maint["S1"],
+        min_outage_intervals=2,
     )
     assert len(inc_partial) == 1
     assert inc_partial[0]["classification"] == "unplanned"
@@ -277,6 +280,7 @@ def test_r6_ist_to_utc_conversion_and_maintenance_classification(tmp_path: Path)
                 _rec(win.start_epoch + INTERVAL_SEC, avail_sec=0, cell_id="S2-1", site_id="S2"),
             ]
         },
+        min_outage_intervals=2,
     )
     assert len(all_incidents) == 1
     assert all_incidents[0]["site_id"] == "S2"
